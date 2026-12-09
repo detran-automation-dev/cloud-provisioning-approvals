@@ -46,11 +46,18 @@ APPROVALS_ROOT="$(pwd)"
 # Tempo máximo de espera pela validação do certificado SSL gerenciado + rotas HTTPS.
 SSL_WAIT_MAX_MINUTES="${SSL_WAIT_MAX_MINUTES:-30}"
 
-echo "=== [1/8] Fetching ephemeral GitHub token & Verifying Cryptographic HMAC-SHA256 Manifest Seal ==="
-GH_PAT="$(gcloud secrets versions access latest --secret=detran-github-org-pat --project="${TARGET_GCP_PROJECT}")"
-echo "::add-mask::${GH_PAT}"
-AUTH_B64="$(printf 'x-access-token:%s' "${GH_PAT}" | base64 -w 0)"
-export MANIFEST_HMAC_SECRET="${GH_PAT}"
+echo "=== [1/8] Fetching ephemeral GitHub App token & Verifying Cryptographic HMAC-SHA256 Manifest Seal ==="
+if [[ -z "${GH_APP_TOKEN:-}" ]]; then
+  GH_APP_TOKEN="$(gcloud secrets versions access latest --secret=detran-github-app-credentials --project="${TARGET_GCP_PROJECT}" | python3 "${APPROVALS_ROOT}/scripts/mint_github_app_token.py" --stdin)"
+fi
+echo "::add-mask::${GH_APP_TOKEN}"
+AUTH_B64="$(printf 'x-access-token:%s' "${GH_APP_TOKEN}" | base64 -w 0)"
+echo "::add-mask::${AUTH_B64}"
+if [[ -z "${MANIFEST_HMAC_SECRET:-}" ]]; then
+  MANIFEST_HMAC_SECRET="$(gcloud secrets versions access latest --secret=detran-manifest-hmac-secret --project="${TARGET_GCP_PROJECT}")"
+fi
+echo "::add-mask::${MANIFEST_HMAC_SECRET}"
+export MANIFEST_HMAC_SECRET
 if [[ -f "${APPROVALS_ROOT}/requests/${WORKLOAD_SLUG}/approval-manifest.json" ]]; then
   python3 "${APPROVALS_ROOT}/scripts/enforce_provisioning_policy.py" \
     --mode pre-deploy \
@@ -387,28 +394,11 @@ cat <<EOF > "${APPROVALS_ROOT}/active-leases/${WORKLOAD_SLUG}.json"
 }
 EOF
 
-CRON_EXPR="$(python3 - "${EXPIRES_AT_EPOCH}" <<'PY'
-import datetime, sys
-dt = datetime.datetime.fromtimestamp(int(sys.argv[1]) + 60, tz=datetime.timezone.utc)
-print(f"{dt.minute} {dt.hour} {dt.day} {dt.month} *")
-PY
-)"
 SCHED_JOB="ttl-exp-${WORKLOAD_SLUG}"
-TRIGGER_URI="https://api.github.com/repos/${GITHUB_ORG}/cloud-provisioning-approvals/contents/teardown-triggers/${WORKLOAD_SLUG}-${EXPIRES_AT_EPOCH}.json"
-TRIGGER_CONTENT_B64="$(printf '{"workload_slug":"%s","expires_at_utc":"%s","ttl":"%s"}\n' "${WORKLOAD_SLUG}" "${EXPIRES_AT_UTC}" "${TTL_LABEL}" | base64 -w 0)"
-TRIGGER_BODY="$(printf '{"message":"chore(ttl-trigger): auto-expire %s after %s","branch":"main","content":"%s"}' "${WORKLOAD_SLUG}" "${TTL_LABEL}" "${TRIGGER_CONTENT_B64}")"
-
+# Zero-PAT TTL scheduling: remove any legacy static-PAT Cloud Scheduler job and rely on
+# ttl-and-budget-teardown.yml (*/15 * * * * keyless WIF cron) to reap expired active-leases/*.json.
 gcloud scheduler jobs delete "${SCHED_JOB}" --location="${REGION}" --project="${TARGET_GCP_PROJECT}" --quiet >/dev/null 2>&1 || true
-gcloud scheduler jobs create http "${SCHED_JOB}" \
-  --location="${REGION}" \
-  --project="${TARGET_GCP_PROJECT}" \
-  --schedule="${CRON_EXPR}" \
-  --time-zone="Etc/UTC" \
-  --uri="${TRIGGER_URI}" \
-  --http-method=PUT \
-  --headers="Authorization=Bearer ${GH_PAT},Accept=application/vnd.github+json,Content-Type=application/json,X-GitHub-Api-Version=2022-11-28,User-Agent=detran-ttl-scheduler" \
-  --message-body="${TRIGGER_BODY}" \
-  --quiet || echo "Aviso: Cloud Scheduler secundario nao criado; o cron do GitHub Actions cobrira o TTL."
+echo "Zero-PAT TTL scheduling: Cloud Scheduler HTTP com token estatico desativado; o workflow keyless WIF ttl-and-budget-teardown.yml (*/15 * * * *) aplicara a expiracao de '${WORKLOAD_SLUG}' em ${EXPIRES_AT_UTC}."
 
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {

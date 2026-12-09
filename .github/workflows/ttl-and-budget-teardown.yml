@@ -6,10 +6,10 @@ on:
     paths:
       - "teardown-triggers/**"
   schedule:
-    # Rede de segurança FinOps (a cada hora): varre leases vencidos e para/remove a infraestrutura
-    # compartilhada que ficou sem nenhum workload (scripts/reap_idle_shared_backing.py). O caminho
-    # principal é o próprio teardown: o último workload removido já para/remove tudo nesta execução.
-    - cron: "41 * * * *"
+    # Rede de segurança FinOps & TTL Zero-PAT (a cada 15 min via WIF keyless): varre leases vencidos
+    # sem depender de PAT estático no Cloud Scheduler e para/remove a infraestrutura compartilhada
+    # ociosa (scripts/reap_idle_shared_backing.py).
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       workload_slug:
@@ -100,6 +100,15 @@ jobs:
       - name: Set up Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Mint Ephemeral GitHub App Token (detran-software-factory-bot[bot])
+        id: bot-token
+        run: |
+          set -euo pipefail
+          BOT_TOKEN="$(gcloud secrets versions access latest --secret="detran-github-app-credentials" --project="detran-gemini" | python3 scripts/mint_github_app_token.py --stdin)"
+          echo "::add-mask::${BOT_TOKEN}"
+          echo "token=${BOT_TOKEN}" >> "$GITHUB_OUTPUT"
+          echo "Minted ephemeral GitHub App installation token for detran-software-factory-bot[bot] (prefix=${BOT_TOKEN:0:4})."
+
       - name: Set up Terraform
         if: steps.check.outputs.needs_teardown == 'true'
         uses: hashicorp/setup-terraform@v3
@@ -121,16 +130,31 @@ jobs:
         if: steps.check.outputs.needs_teardown == 'true' && steps.destroy.outputs.destroyed_count != '0'
         run: |
           set -euo pipefail
-          GH_PAT=$(gcloud secrets versions access latest --secret="detran-github-org-pat" --project="detran-gemini")
+          BOT_TOKEN="$(gcloud secrets versions access latest --secret="detran-github-app-credentials" --project="detran-gemini" | python3 scripts/mint_github_app_token.py --stdin)"
+          echo "::add-mask::${BOT_TOKEN}"
+          AUTH_B64="$(printf 'x-access-token:%s' "${BOT_TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${AUTH_B64}"
           git config --local --unset-all http.https://github.com/.extraheader || true
-          git config user.name "Ernani Joppert Pontes Martins"
-          git config user.email "114523+ernani@users.noreply.github.com"
+          git config user.name "detran-software-factory-bot[bot]"
+          git config user.email "5887445+detran-software-factory-bot[bot]@users.noreply.github.com"
           git rm -r -f --ignore-unmatch -- teardown-triggers/ || echo "::warning::Falha ao limpar teardown-triggers/"
-          git add -A active-leases/
+          for p in active-leases teardown-triggers cost-ledger; do
+            if [ -e "$p" ] || git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+              git add -A -- "$p"
+            fi
+          done
           if ! git diff --cached --quiet; then
             git commit -m "chore(ttl-teardown): destroy expired workloads (${{ steps.destroy.outputs.destroyed_slugs }}) [skip ci]"
-            git pull --rebase "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" main
-            git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            GIT_TERMINAL_PROMPT=0 \
+            git pull --rebase "https://github.com/${GITHUB_REPOSITORY}.git" main
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            GIT_TERMINAL_PROMPT=0 \
+            git push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           fi
 
       # FinOps (carência 0: o último teardown já zera a infraestrutura compartilhada nesta execução):
